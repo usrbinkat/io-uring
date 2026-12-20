@@ -57,6 +57,7 @@ pub struct Submitter<'a> {
     sq_tail: *const atomic::AtomicU32,
     sq_flags: *const atomic::AtomicU32,
     ring_fd_registered: Option<u32>,
+    no_iowait: bool,
 }
 
 impl<'a> Submitter<'a> {
@@ -68,6 +69,7 @@ impl<'a> Submitter<'a> {
         sq_tail: *const atomic::AtomicU32,
         sq_flags: *const atomic::AtomicU32,
         ring_fd_registered: Option<u32>,
+        no_iowait: bool,
     ) -> Submitter<'a> {
         Submitter {
             fd,
@@ -76,6 +78,7 @@ impl<'a> Submitter<'a> {
             sq_tail,
             sq_flags,
             ring_fd_registered,
+            no_iowait,
         }
     }
 
@@ -127,6 +130,14 @@ impl<'a> Submitter<'a> {
             .map(|arg| cast_ptr(arg).cast())
             .unwrap_or_else(ptr::null);
         let size = mem::size_of::<T>();
+        // Set only when the kernel advertises IORING_FEAT_NO_IOWAIT
+        // (`IoUring::set_no_iowait`): a kernel that does not advertise it
+        // refuses the flag with EINVAL.
+        let flag = if self.no_iowait {
+            flag | EnterFlags::NO_IOWAIT.bits()
+        } else {
+            flag
+        };
         let (enter_fd, enter_flags) = match self.ring_fd_registered {
             Some(idx) => (idx as RawFd, flag | EnterFlags::REGISTERED_RING.bits()),
             None => (self.fd.as_raw_fd(), flag),

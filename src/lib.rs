@@ -85,6 +85,7 @@ where
     params: Parameters,
     memory: ManuallyDrop<MemoryMap>,
     ring_fd_registered: Option<u32>,
+    no_iowait: bool,
 }
 
 #[allow(dead_code)]
@@ -219,6 +220,7 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
             params: Parameters(p),
             memory: ManuallyDrop::new(mm),
             ring_fd_registered: None,
+            no_iowait: false,
         })
     }
 
@@ -233,6 +235,7 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
             self.sq.tail,
             self.sq.flags,
             self.ring_fd_registered,
+            self.no_iowait,
         )
     }
 
@@ -279,6 +282,25 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
         }
     }
 
+    /// Stop the kernel from accounting this ring's waits as iowait.
+    ///
+    /// A task that waits on a ring while requests are in flight is marked
+    /// as in iowait (`io_uring/wait.c` `__io_cqring_wait_schedule`), which
+    /// cpufreq and pressure-stall information (PSI) count as a stall on
+    /// I/O. A ring whose requests wait on sockets or other event sources
+    /// that may stay quiet indefinitely is then reported as stalled on I/O
+    /// for as long as it waits. After this call every `io_uring_enter(2)`
+    /// this instance makes carries `IORING_ENTER_NO_IOWAIT`.
+    ///
+    /// Returns whether the setting took effect: the kernel accepts the flag
+    /// only when it advertises `IORING_FEAT_NO_IOWAIT`, and refuses an
+    /// enter with a flag it does not know (`EINVAL`), so on a kernel that
+    /// does not advertise it nothing changes and `false` is returned.
+    pub fn set_no_iowait(&mut self) -> bool {
+        self.no_iowait = self.params.is_feature_no_iowait();
+        self.no_iowait
+    }
+
     /// Get the submitter, submission queue and completion queue of the io_uring instance. This can
     /// be used to operate on the different parts of the io_uring instance independently.
     ///
@@ -300,6 +322,7 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
             self.sq.tail,
             self.sq.flags,
             self.ring_fd_registered,
+            self.no_iowait,
         );
         (submit, self.sq.borrow(), self.cq.borrow())
     }
@@ -688,6 +711,13 @@ impl Parameters {
         self.0.features & sys::IORING_FEAT_MIN_TIMEOUT != 0
     }
 
+    /// Whether the kernel accepts `IORING_ENTER_NO_IOWAIT`, which keeps a
+    /// task waiting on the ring from being accounted as in iowait. See
+    /// [`IoUring::set_no_iowait`].
+    pub fn is_feature_no_iowait(&self) -> bool {
+        self.0.features & sys::IORING_FEAT_NO_IOWAIT != 0
+    }
+
     /// The number of submission queue entries allocated.
     pub fn sq_entries(&self) -> u32 {
         self.0.sq_entries
@@ -720,6 +750,7 @@ impl std::fmt::Debug for Parameters {
             )
             .field("is_feature_poll_32bits", &self.is_feature_poll_32bits())
             .field("is_feature_reg_reg_ring", &self.is_feature_reg_reg_ring())
+            .field("is_feature_no_iowait", &self.is_feature_no_iowait())
             .field("sq_entries", &self.0.sq_entries)
             .field("cq_entries", &self.0.cq_entries)
             .finish()
@@ -736,5 +767,32 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> AsRawFd for IoUring<S, C> {
 impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> AsFd for IoUring<S, C> {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod no_iowait_tests {
+    use super::*;
+
+    /// `set_no_iowait` takes effect exactly when the kernel advertises
+    /// `IORING_FEAT_NO_IOWAIT`, and a wait made with it in force is
+    /// accepted (an unknown enter flag would fail it with `EINVAL`). What
+    /// the flag changes, the accounting of the wait, is shown by
+    /// `examples/iowait_probe.rs` run in a cgroup of its own.
+    #[test]
+    fn no_iowait_applies_only_where_advertised_and_waits_with_it_succeed() {
+        let mut ring = IoUring::new(4).expect("ring");
+        let advertised = ring.params().is_feature_no_iowait();
+        assert_eq!(ring.set_no_iowait(), advertised);
+        // SAFETY: a Nop names no memory.
+        unsafe { ring.submission().push(&opcode::Nop::new().build()) }.expect("queue has room");
+        assert_eq!(ring.submit_and_wait(1).expect("the wait is accepted"), 1);
+        assert_eq!(
+            ring.completion()
+                .next()
+                .expect("the Nop completes")
+                .result(),
+            0
+        );
     }
 }
