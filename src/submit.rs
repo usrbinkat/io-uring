@@ -142,15 +142,8 @@ impl<'a> Submitter<'a> {
             Some(idx) => (idx as RawFd, flag | EnterFlags::REGISTERED_RING.bits()),
             None => (self.fd.as_raw_fd(), flag),
         };
-        sys::io_uring_enter(
-            enter_fd,
-            to_submit,
-            min_complete,
-            enter_flags,
-            arg,
-            size,
-        )
-        .map(|res| res as _)
+        sys::io_uring_enter(enter_fd, to_submit, min_complete, enter_flags, arg, size)
+            .map(|res| res as _)
     }
 
     /// Submit all queued submission queue events to the kernel.
